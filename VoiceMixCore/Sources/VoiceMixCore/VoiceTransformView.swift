@@ -5,6 +5,7 @@ import os
 
 @MainActor
 public final class VoiceTransformViewModel: NSObject, ObservableObject {
+    /// Screen the view renders; a read-only projection of `phase`.
     enum Step {
         case persona
         case record
@@ -20,9 +21,60 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
         let videoURL: URL
     }
 
-    @Published var step: Step = .persona
+    /// Sub-states of the record screen.
+    private enum RecordState {
+        case idle
+        case recording
+        /// Stop tapped; the mic stays open for `AudioRecorder.stopTailBuffer` before the
+        /// take is finalized and handed to conversion. Still shown as recording.
+        case stopping
+        /// A finished take kept for a manual convert tap (transient failure, interruption,
+        /// queue cancel/give-up). `resumeOnActivate`: background expiry cancelled its
+        /// conversion, so the next activation retries it automatically.
+        case takeReady(URL, resumeOnActivate: Bool)
+    }
+
+    /// 503 auto-retry budget for one take (in-memory only — suspended scope). Carried
+    /// from `.queued` into the resubmit's `.transforming` so a fresh 503 keeps counting;
+    /// any other outcome drops it, and a manual convert tap starts a fresh one.
+    private struct QueueBudget {
+        let recordedURL: URL
+        /// Anchored on first entering `.queued`; drives the 4-minute ceiling.
+        let firstQueuedAt: Date
+        /// Count of 503s seen; drives the 4-attempt ceiling.
+        var attempts: Int
+    }
+
+    private struct Conversion {
+        /// Identity of this conversion; stale tasks/waiters compare it and no-op.
+        let token: UUID
+        let task: Task<Void, Never>
+        let recordedURL: URL
+        /// Non-nil when this is a resubmit from `.queued`.
+        let queueBudget: QueueBudget?
+    }
+
+    /// Single source of truth for the flow. Leaving a phase drops its data; side
+    /// effects (timers, task, mic) are torn down in one place by `transition(to:)`.
+    private enum Phase {
+        case persona
+        case record(RecordState)
+        case transforming(Conversion)
+        /// `deadline`: wall-clock time (anchor + eta + jitter) the countdown resubmits at.
+        case queued(QueueBudget, deadline: Date)
+        case review(PreparedClip)
+
+        /// The mic is open (including the stop tail).
+        var isCapturing: Bool {
+            switch self {
+            case .record(.recording), .record(.stopping): return true
+            default: return false
+            }
+        }
+    }
+
+    @Published private var phase: Phase = .persona
     @Published var selectedPersona: VoicePersona = VoicePersona.all[0]
-    @Published var isRecording = false
     @Published var seconds: TimeInterval = 0
     @Published var waveformBars: [Double] = Array(repeating: 0.16, count: 54)
     @Published var statusLine = "Tap to record"
@@ -30,38 +82,35 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
     @Published var isPlaying = false
     @Published var isSending = false
 
+    var step: Step {
+        switch phase {
+        case .persona: return .persona
+        case .record: return .record
+        case .transforming: return .transforming
+        case .queued: return .queued
+        case .review: return .review
+        }
+    }
+
+    /// True while the mic is open, including the stop tail.
+    var isRecording: Bool { phase.isCapturing }
+
     public var onDismiss: (() -> Void)?
     public var onInsert: ((URL, @escaping (Error?) -> Void) -> Void)?
 
     private let log = Logger(subsystem: "com.aaron.voiceMixer", category: "flow")
     private let service: ConvertService
     private let recorder: AudioRecorder
-    private var conversionTask: Task<Void, Never>?
-    /// Identity of the in-flight conversion; stale tasks/waiters check it and no-op.
-    private var conversionToken: UUID?
+    /// Live while capturing (`.recording` / `.stopping`).
     private var recordTimer: Timer?
     private var levelTimer: Timer?
+    /// Live while `.transforming` with the cycling statuses.
     private var statusTimer: Timer?
+    /// Live while `.queued`.
+    private var queuedTimer: Timer?
     private var playbackTimer: Timer?
     private var audioPlayer: AVAudioPlayer?
-    private var preparedClip: PreparedClip?
-    /// Last successful recording, retained only after a transient conversion
-    /// failure so the user can retry without re-recording.
-    private var lastRecordedURL: URL?
-    /// Set when background expiry cancelled a conversion; the next activation retries it.
-    private var resumeOnActivate = false
     private var statusIndex = 0
-
-    // MARK: Queued auto-retry state (in-memory only — suspended scope)
-    /// The take being auto-resubmitted while queued.
-    private var queuedRecordedURL: URL?
-    /// Wall-clock deadline (anchor + eta + jitter) the countdown resubmits at.
-    private var queuedDeadline: Date?
-    /// Budget anchor: set on FIRST entering `queued`, drives the 4-minute ceiling.
-    private var firstQueuedAt: Date?
-    /// Count of fresh 503s seen while queued; drives the 4-attempt ceiling.
-    private var queuedAttempts = 0
-    private var queuedTimer: Timer?
 
     private let transformStatuses = [
         "Uploading your voice…",
@@ -85,8 +134,9 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
         }
     }
 
+    /// No conversion to cancel here: a running conversion task holds `self` strongly
+    /// until it finishes, so the model can't deinit under one.
     deinit {
-        conversionTask?.cancel()
         recordTimer?.invalidate()
         levelTimer?.invalidate()
         statusTimer?.invalidate()
@@ -95,12 +145,51 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
         audioPlayer?.stop()
     }
 
+    // MARK: - Phase transitions
+
+    private func transition(to next: Phase) {
+        tearDown(leaving: phase, entering: next)
+        phase = next
+    }
+
+    /// Tears down the side effects owned by `old`. The only place timers, the
+    /// conversion task, and an open mic are released on a phase change.
+    private func tearDown(leaving old: Phase, entering next: Phase) {
+        switch old {
+        case .record(.recording), .record(.stopping):
+            guard !next.isCapturing else { return }  // recording → stopping keeps the mic and timers
+            stopRecordingTimers()
+            // Abandoned mid-take (Back / collapse / dismiss). No-op when the take was
+            // already finalized by the stop tail, resign, the cap, or an interruption.
+            recorder.stopRecording()
+        case let .transforming(conversion):
+            // Dropping the phase invalidates the token; cancel so the task and its
+            // background waiter wind down. Harmless when the task is the caller.
+            conversion.task.cancel()
+            stopStatusTimer()
+        case .queued:
+            queuedTimer?.invalidate()
+            queuedTimer = nil
+        case .persona, .record(.idle), .record(.takeReady), .review:
+            break
+        }
+    }
+
+    private func currentConversion(_ token: UUID) -> Conversion? {
+        guard case let .transforming(conversion) = phase, conversion.token == token else { return nil }
+        return conversion
+    }
+
+    private func showRecordScreen(_ state: RecordState, status: String) {
+        transition(to: .record(state))
+        statusLine = status
+    }
+
+    // MARK: - Host lifecycle
+
     public func cancel() {
         stopPlayback()
-        cancelConversion()
-        if isRecording {
-            _ = recorder.stopRecording()
-        }
+        transition(to: .persona)
         onDismiss?()
     }
 
@@ -109,7 +198,7 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
     /// goBack()->cancel()->onDismiss, which fires a redundant requestPresentationStyle(.compact)
     /// mid-transition and leaves the sheet stuck half-expanded on the next re-open.
     public func handlePresentationCollapse() {
-        switch step {
+        switch phase {
         case .persona, .transforming, .review:
             return
         case .record:
@@ -124,15 +213,14 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
     /// Re-drive work that a suspend froze. Queued countdowns/resubmits are re-armed
     /// off the in-memory anchor; a background-expiry-cancelled convert is retried.
     public func handleDidBecomeActive() {
-        if step == .queued {
+        switch phase {
+        case .queued:
             resumeQueuedIfNeeded()
-            return
+        case let .record(.takeReady(retryURL, resumeOnActivate: true)):
+            startConversion(from: retryURL)
+        default:
+            break
         }
-        guard resumeOnActivate else { return }
-        resumeOnActivate = false
-        guard step == .record, let retryURL = lastRecordedURL else { return }
-        lastRecordedURL = nil
-        startConversion(from: retryURL)
     }
 
     /// On resign (dim/lock/app-switch) never cancel an in-flight conversion. Don't
@@ -140,78 +228,62 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
     /// while suspended, so stop cleanly and KEEP the partial take (item 6) rather
     /// than firing a doomed background convert.
     public func handleResignActivePreservingConversion() {
-        if isRecording {
-            preserveInterruptedRecording(recorder.stopRecording())
+        if phase.isCapturing {
+            // `nil`: the cap or an interruption already finalized the take; its
+            // pending callback settles the phase.
+            if let recordedURL = recorder.stopRecording() {
+                preserveInterruptedRecording(recordedURL)
+            }
         } else if isPlaying {
             stopPlayback()
         }
     }
 
+    // MARK: - User actions
+
     func nextFromPersona() {
-        step = .record
-        statusLine = "Tap to record"
+        showRecordScreen(.idle, status: "Tap to record")
         seedWaveform()
     }
 
     public func goBack() {
         stopPlayback()
-        lastRecordedURL = nil
-        switch step {
+        switch phase {
         case .persona:
             cancel()
         case .record:
-            leaveRecordStep()
-            step = .persona
-        case .transforming:
-            cancelConversion()
-            returnToRecordStep()
+            transition(to: .persona)
+        case .transforming, .review:
+            showRecordScreen(.idle, status: "Tap to record")
         case .queued:
-            cancelQueued()  // keeps the take; re-sets lastRecordedURL after the reset above
-        case .review:
-            preparedClip = nil
-            returnToRecordStep()
+            cancelQueued()
         }
-    }
-
-    private func leaveRecordStep() {
-        if isRecording {
-            _ = recorder.stopRecording()
-            stopRecordingTimers()
-            isRecording = false
-        }
-    }
-
-    private func returnToRecordStep() {
-        step = .record
-        statusLine = "Tap to record"
     }
 
     func recordButtonTapped() {
-        if isRecording {
-            stopAndConvert()
-        } else if let retryURL = lastRecordedURL {
-            // Manual retry after a transient failure (or budget-exhausted queue).
-            // A manual tap starts a fresh queue budget.
-            lastRecordedURL = nil
-            tearDownQueued()
-            startConversion(from: retryURL)
-        } else {
+        guard case let .record(state) = phase else { return }
+        switch state {
+        case .idle:
             beginRecording()
+        case .recording:
+            stopAndConvert()
+        case .stopping:
+            break  // already finalizing this take
+        case let .takeReady(retryURL, _):
+            // Manual retry after a transient failure, interruption, or queue
+            // cancel/give-up. A manual tap starts a fresh queue budget.
+            startConversion(from: retryURL)
         }
     }
 
     func redo() {
         stopPlayback()
-        preparedClip = nil
-        lastRecordedURL = nil
-        tearDownQueued()
-        step = .record
-        statusLine = "Tap to record"
+        showRecordScreen(.idle, status: "Tap to record")
         seedWaveform()
     }
 
     func togglePlayback() {
-        guard let audioURL = preparedClip?.audioURL else { return }
+        guard case let .review(clip) = phase else { return }
         if isPlaying {
             stopPlayback(resetProgress: true)
             return
@@ -220,7 +292,7 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
             try AVAudioSession.sharedInstance().setActive(true)
-            let player = try AVAudioPlayer(contentsOf: audioURL)
+            let player = try AVAudioPlayer(contentsOf: clip.audioURL)
             player.delegate = self
             player.prepareToPlay()
             player.play()
@@ -235,7 +307,7 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
     }
 
     func send() {
-        guard let videoURL = preparedClip?.videoURL, let onInsert else {
+        guard case let .review(clip) = phase, let onInsert else {
             statusLine = "Nothing to send"
             return
         }
@@ -243,7 +315,7 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
         stopPlayback()
         isSending = true
         statusLine = "Inserting…"
-        onInsert(videoURL) { [weak self] error in
+        onInsert(clip.videoURL) { [weak self] error in
             Task { @MainActor in
                 self?.handleInsertCompletion(error)
             }
@@ -267,15 +339,14 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
     private func handleInsertSuccess() {
         log.info("SEND: insertAttachment completed")
         statusLine = "Added to message — tap Send in Messages"
-        preparedClip = nil
-        step = .persona
+        transition(to: .persona)
         seedWaveform()
         onDismiss?()
     }
 
+    // MARK: - Recording
+
     private func beginRecording() {
-        preparedClip = nil
-        tearDownQueued()  // a brand-new take starts a fresh queue budget
         stopPlayback()
 
         switch AudioRecorder.micPermission {
@@ -291,7 +362,7 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
             try recorder.startRecording()
             log.info("REC: startRecording success")
             seconds = 0
-            isRecording = true
+            transition(to: .record(.recording))
             statusLine = "Tap to stop"
             waveformBars = Array(repeating: 0.10, count: 54)
             startRecordingTimers()
@@ -301,40 +372,47 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
         }
     }
 
-    /// `tail`: keep the mic open ~0.4s after stop so the final word isn't clipped by AAC
-    /// finalization (see `AudioRecorder.stopRecording(tail:)`). The deliberate stop-button
-    /// path uses the tail; the resign-active path passes `false` to finalize immediately
-    /// before the app is suspended.
-    private func stopAndConvert(tail: Bool = true) {
+    /// Keeps the mic open ~0.4s after stop so the final word isn't clipped by AAC
+    /// finalization (see `AudioRecorder.stopRecording(tail:)`), then converts the take.
+    /// `.stopping` is the handoff guard: whoever leaves it first owns the take.
+    private func stopAndConvert() {
         // Read the wall-clock backstop before stopping clears the start time:
         // if the run-loop cap timer fired late (e.g. extension suspended), the
         // clip may have run past the cap and is enforced downstream by size.
         if recorder.hasExceededMaxDuration {
             log.info("REC: stop with clip past max duration (timer delivered late)")
         }
+        transition(to: .record(.stopping))
         Task { @MainActor [weak self] in
             guard let self else { return }
-            guard let recordedURL = await self.recorder.stopRecording(tail: tail) else {
-                self.stopRecordingTimers()
-                self.isRecording = false
-                self.statusLine = "Recording failed"
-                return
-            }
-            // Abandoned during the tail window (Back / collapse / superseded stop).
-            guard self.isRecording else { return }
+            let recordedURL = await self.recorder.stopRecording(tail: true)
+            // Left `.stopping` during the tail (Back / collapse / resign / cap /
+            // interruption): that path already settled the take.
+            guard case .record(.stopping) = self.phase else { return }
+            // `nil` while still stopping: the cap or an interruption finalized the
+            // take during the tail and its callback (already queued) delivers it.
+            guard let recordedURL else { return }
             self.startConversion(from: recordedURL)
         }
     }
 
-    private func recordingReachedMaxDuration(_ recordedURL: URL?) {
-        guard let recordedURL else {
-            stopRecordingTimers()
-            isRecording = false
-            statusLine = "Recording failed"
-            return
-        }
+    private func recordingReachedMaxDuration(_ recordedURL: URL) {
+        guard phase.isCapturing else { return }
         startConversion(from: recordedURL)
     }
+
+    /// An `AVAudioSession` interruption stopped capture (lock/background) (item 6).
+    private func recordingInterrupted(_ recordedURL: URL) {
+        guard phase.isCapturing else { return }
+        preserveInterruptedRecording(recordedURL)
+    }
+
+    /// Keep the partial take on the record screen so the user can convert or re-record.
+    private func preserveInterruptedRecording(_ recordedURL: URL) {
+        showRecordScreen(.takeReady(recordedURL, resumeOnActivate: false), status: "Ready — tap to convert")
+    }
+
+    // MARK: - Conversion
 
     /// Conservative client-side ceiling on the recorded upload, mirroring the
     /// backend's 10 MiB convert limit (`LiveConvertService.maxUploadBytes`). At
@@ -342,57 +420,54 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
     /// rather than attempt a doomed upload + encode for an oversized take.
     private static let maxRecordingBytes = 10 * 1024 * 1024
 
-    /// `statusOverride`: a fixed status line (e.g. "Converting…" on a queued
-    /// resubmit) shown in place of the cycling transform statuses.
-    private func startConversion(from recordedURL: URL, statusOverride: String? = nil) {
-        stopRecordingTimers()
-        stopQueuedCountdown()  // leaving the countdown; keep the budget counters
-        isRecording = false
-        resumeOnActivate = false
-
+    /// `queueBudget`: non-nil for a resubmit from `.queued`, which shows a fixed
+    /// "Converting…" in place of the cycling transform statuses.
+    private func startConversion(from recordedURL: URL, queueBudget: QueueBudget? = nil) {
         // Fail fast on an oversized take before the upload + heavy mp4 encode.
         if let size = try? FileManager.default.attributesOfItem(atPath: recordedURL.path)[.size] as? Int,
            size > Self.maxRecordingBytes {
             log.error("CONVERT: recording too large \(size) bytes > \(Self.maxRecordingBytes)")
-            handleConversionFailure(ConvertServiceError.fileTooLarge(bytes: size), recordedURL: recordedURL)
+            handleConversionFailure(ConvertServiceError.fileTooLarge(bytes: size),
+                                    recordedURL: recordedURL,
+                                    queueBudget: queueBudget)
             return
         }
 
-        step = .transforming
-        statusIndex = 0
-        if let statusOverride {
-            statusLine = statusOverride
-        } else {
-            statusLine = transformStatuses[0]
-            startStatusTimer()
-        }
-
         let token = UUID()
-        conversionToken = token
-
-        conversionTask?.cancel()
+        // Runs on the main actor, so it can't observe `phase` before the
+        // transition below installs this conversion.
         let task = Task { [weak self] in
             guard let self else { return }
             do {
                 let clip = try await self.prepareClip(from: recordedURL)
                 try Task.checkCancellation()
-                guard self.conversionToken == token else { return }
+                guard self.currentConversion(token) != nil else { return }
                 self.finishConversion(with: clip)
             } catch is CancellationError {
-                guard self.conversionToken == token else { return }
-                self.handleConversionCancellation(recordedURL: recordedURL)
+                guard let conversion = self.currentConversion(token) else { return }
+                self.handleConversionCancellation(recordedURL: conversion.recordedURL)
             } catch {
-                guard self.conversionToken == token else { return }
+                guard let conversion = self.currentConversion(token) else { return }
                 self.log.error("CONVERT: failed \(String(describing: error))")
-                self.stopStatusTimer()
-                self.handleConversionFailure(error, recordedURL: recordedURL)
-                self.conversionTask = nil
-                self.conversionToken = nil
+                self.handleConversionFailure(error,
+                                             recordedURL: conversion.recordedURL,
+                                             queueBudget: conversion.queueBudget)
             }
         }
-        conversionTask = task
+        transition(to: .transforming(Conversion(token: token,
+                                                task: task,
+                                                recordedURL: recordedURL,
+                                                queueBudget: queueBudget)))
+        statusIndex = 0
+        if queueBudget != nil {
+            statusLine = "Converting…"
+        } else {
+            statusLine = transformStatuses[0]
+            startStatusTimer()
+        }
+
         Self.holdBackgroundActivity(for: task, token: token, isCurrent: { [weak self] in
-            await MainActor.run { [weak self] in self?.conversionToken == token }
+            await MainActor.run { [weak self] in self?.currentConversion(token) != nil }
         })
     }
 
@@ -421,91 +496,79 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
     }
 
     private func finishConversion(with clip: PreparedClip) {
-        preparedClip = clip
-        stopStatusTimer()
-        step = .review
+        transition(to: .review(clip))
         statusLine = "Transformed · \(formattedDuration)"
-        conversionTask = nil
-        conversionToken = nil
     }
 
     /// Reached only when background expiry cancels an in-flight conversion —
-    /// voluntary cancels invalidate the token first. Keep the take so the next
-    /// activation (or a tap) retries it instead of dead-ending in `.transforming`.
+    /// voluntary cancels leave `.transforming` first, so the token no longer matches.
+    /// Keep the take so the next activation (or a tap) retries it instead of
+    /// dead-ending in `.transforming`.
     private func handleConversionCancellation(recordedURL: URL) {
-        stopStatusTimer()
-        statusLine = "Interrupted — tap to retry"
-        lastRecordedURL = recordedURL
-        resumeOnActivate = true
-        step = .record
-        conversionTask = nil
-        conversionToken = nil
+        showRecordScreen(.takeReady(recordedURL, resumeOnActivate: true), status: "Interrupted — tap to retry")
     }
 
     /// Maps a `ConvertServiceError` to distinct user-visible copy. On transient
-    /// failures (502 / network) we KEEP the selected persona and the recorded
+    /// failures (502 / lost or timed-out job / network) we KEEP the selected persona and the recorded
     /// clip so the user can retry by tapping record again, rather than being
     /// dropped silently back to an empty record screen.
-    private func handleConversionFailure(_ error: Error, recordedURL: URL) {
+    private func handleConversionFailure(_ error: Error, recordedURL: URL, queueBudget: QueueBudget?) {
         // 503 busy → enter the queued auto-retry state instead of dead-ending.
         if case let ConvertServiceError.busy(retryAfter) = error {
-            enterQueued(retryAfter: retryAfter, recordedURL: recordedURL)
+            enterQueued(retryAfter: retryAfter, recordedURL: recordedURL, budget: queueBudget)
             return
         }
 
+        let status: String
         let transient: Bool
         switch error {
         case ConvertServiceError.httpStatus(404, _):
-            statusLine = "Voice unavailable — try another"
+            status = "Voice unavailable — try another"
             transient = false
         case ConvertServiceError.httpStatus(413, _),
              ConvertServiceError.httpStatus(422, _),
              ConvertServiceError.fileTooLarge:
-            statusLine = "Recording too long or large"
+            status = "Recording too long or large"
             transient = false
-        case ConvertServiceError.httpStatus(502, _):
-            statusLine = "Voice engine busy — tap to retry"
+        case ConvertServiceError.httpStatus(502, _),
+             ConvertServiceError.jobLost,
+             ConvertServiceError.jobTimedOut:
+            status = "Voice engine busy — tap to retry"
             transient = true
         case ConvertServiceError.network:
-            statusLine = "No connection — tap to retry"
+            status = "No connection — tap to retry"
             transient = true
         case ConvertServiceError.httpStatus(let code, _):
-            statusLine = "Convert failed (\(code))"
+            status = "Convert failed (\(code))"
             transient = false
         default:
-            statusLine = "Convert failed"
+            status = "Convert failed"
             transient = false
         }
 
         // Always return to the record screen so the user can act on the status.
         // The persona is never reset here. On transient failures we keep the
-        // last recording around so a retry doesn't require re-recording.
-        lastRecordedURL = transient ? recordedURL : nil
-        step = .record
+        // recording around so a retry doesn't require re-recording.
+        showRecordScreen(transient ? .takeReady(recordedURL, resumeOnActivate: false) : .idle, status: status)
     }
 
     // MARK: - Queued auto-retry (503 busy)
 
-    /// Enter (or refresh) the queued state after a 503. Anchors the budget on the
-    /// first entry, counts the attempt, and either gives up or starts a countdown.
-    private func enterQueued(retryAfter: Int, recordedURL: URL) {
-        queuedRecordedURL = recordedURL
+    /// Enter `.queued` after a 503. Anchors a new budget unless this was a queued
+    /// resubmit, counts the attempt, and either gives up or starts a countdown.
+    private func enterQueued(retryAfter: Int, recordedURL: URL, budget: QueueBudget?) {
         let now = Date()
-        if firstQueuedAt == nil { firstQueuedAt = now }
-        queuedAttempts += 1
-        if QueuedRetryPolicy.shouldGiveUp(attempts: queuedAttempts,
-                                          firstQueuedAt: firstQueuedAt!,
+        var budget = budget ?? QueueBudget(recordedURL: recordedURL, firstQueuedAt: now, attempts: 0)
+        budget.attempts += 1
+        if QueuedRetryPolicy.shouldGiveUp(attempts: budget.attempts,
+                                          firstQueuedAt: budget.firstQueuedAt,
                                           now: now) {
-            returnToRecordKeepingTake()
+            returnToRecordKeepingTake(budget.recordedURL)
             return
         }
-        startQueuedCountdown(eta: retryAfter, now: now)
-    }
-
-    private func startQueuedCountdown(eta: Int, now: Date = Date()) {
         let jitter = Double.random(in: 0...QueuedRetryPolicy.maxJitterSeconds)
-        queuedDeadline = QueuedRetryPolicy.deadline(anchor: now, eta: eta, jitter: jitter)
-        step = .queued
+        let deadline = QueuedRetryPolicy.deadline(anchor: now, eta: retryAfter, jitter: jitter)
+        transition(to: .queued(budget, deadline: deadline))
         armQueuedCountdown()
     }
 
@@ -524,87 +587,40 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
     /// give-up), false if it refreshed the display and should keep ticking.
     @discardableResult
     private func evaluateQueuedTick() -> Bool {
-        guard step == .queued, let deadline = queuedDeadline, let firstQueuedAt else { return true }
-        if QueuedRetryPolicy.budgetExhausted(firstQueuedAt: firstQueuedAt) {
-            returnToRecordKeepingTake()
+        guard case let .queued(budget, deadline) = phase else { return true }
+        if QueuedRetryPolicy.budgetExhausted(firstQueuedAt: budget.firstQueuedAt) {
+            returnToRecordKeepingTake(budget.recordedURL)
             return true
         }
         let remaining = QueuedRetryPolicy.remaining(deadline: deadline)
         if remaining <= 0 {
-            resubmitQueued()
+            // Resubmit the kept take, carrying the budget: a fresh 503 re-enters
+            // `.queued` (via `handleConversionFailure`) and increments attempts.
+            startConversion(from: budget.recordedURL, queueBudget: budget)
             return true
         }
         statusLine = "Queued — about \(QueuedRetryPolicy.displaySeconds(remaining: remaining))s"
         return false
     }
 
-    /// Countdown expired: resubmit the kept take. A fresh 503 re-enters `queued`
-    /// (via `handleConversionFailure`) and increments attempts.
-    private func resubmitQueued() {
-        guard let url = queuedRecordedURL else {
-            returnToRecordKeepingTake()
-            return
-        }
-        stopQueuedCountdown()
-        startConversion(from: url, statusOverride: "Converting…")
-    }
-
     /// Shared foreground/collapse resume path: re-arm the frozen countdown off the
     /// in-memory anchor (recomputes remaining; resubmits immediately if overdue).
     private func resumeQueuedIfNeeded() {
-        guard step == .queued else { return }
+        guard case .queued = phase else { return }
         armQueuedCountdown()
     }
 
-    /// User-tapped Cancel on the queued screen (item 7): stop the pending resubmit,
-    /// invalidate the token, and return to record with the take kept.
+    /// User-tapped Cancel on the queued screen (item 7): drop the pending resubmit
+    /// and return to record with the take kept.
     func cancelQueued() {
-        returnToRecordKeepingTake()
+        guard case let .queued(budget, _) = phase else { return }
+        returnToRecordKeepingTake(budget.recordedURL)
     }
 
     /// Land back on the record screen keeping the take for a manual convert. Used by
     /// the budget/attempt fallback (item 3) and Cancel (item 7) — one neutral copy.
-    private func returnToRecordKeepingTake() {
-        let url = queuedRecordedURL
-        tearDownQueued()
-        lastRecordedURL = url
-        statusLine = "Ready — tap to convert"
-        step = .record
-    }
-
-    /// Invalidate the countdown timer/deadline (leaves budget counters).
-    private func stopQueuedCountdown() {
-        queuedTimer?.invalidate()
-        queuedTimer = nil
-        queuedDeadline = nil
-    }
-
-    /// Full reset of queued state, including the budget anchor and the kept take.
-    private func tearDownQueued() {
-        stopQueuedCountdown()
-        firstQueuedAt = nil
-        queuedAttempts = 0
-        queuedRecordedURL = nil
-    }
-
-    // MARK: - Recording interruption (item 6)
-
-    /// An `AVAudioSession` interruption stopped capture (lock/background). Keep the
-    /// partial take on the record screen so the user can continue or re-record.
-    private func recordingInterrupted(_ recordedURL: URL?) {
-        preserveInterruptedRecording(recordedURL)
-    }
-
-    private func preserveInterruptedRecording(_ recordedURL: URL?) {
-        stopRecordingTimers()
-        isRecording = false
-        if let recordedURL {
-            lastRecordedURL = recordedURL
-            statusLine = "Ready — tap to convert"
-        } else {
-            statusLine = "Tap to record"
-        }
-        step = .record
+    private func returnToRecordKeepingTake(_ recordedURL: URL) {
+        showRecordScreen(.takeReady(recordedURL, resumeOnActivate: false), status: "Ready — tap to convert")
     }
 
     private func prepareClip(from recordedURL: URL) async throws -> PreparedClip {
@@ -639,16 +655,7 @@ public final class VoiceTransformViewModel: NSObject, ObservableObject {
         }
     }
 
-    private func cancelConversion() {
-        conversionTask?.cancel()
-        conversionTask = nil
-        // Invalidate the identity so the cancelled task (and its background
-        // waiter) can't mutate state for this superseded conversion.
-        conversionToken = nil
-        resumeOnActivate = false
-        stopStatusTimer()
-        tearDownQueued()
-    }
+    // MARK: - Timers
 
     private func scheduledMainActorTimer(interval: TimeInterval,
                                          tick: @escaping @MainActor (VoiceTransformViewModel) -> Void) -> Timer {

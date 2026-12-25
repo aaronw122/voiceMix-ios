@@ -12,6 +12,7 @@ final class LiveConvertServiceTests: XCTestCase {
         let expectedAudio = Data([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x01, 0x02])
         URLProtocolStub.requestHandler = { request in
             XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "audio/mpeg")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Prefer"), "respond-async")
             return try Self.response(
                 for: request,
                 statusCode: 200,
@@ -193,12 +194,177 @@ final class LiveConvertServiceTests: XCTestCase {
         XCTAssertEqual(temporaryMP3Files(), filesBefore)
     }
 
-    private func makeService() -> LiveConvertService {
+    // MARK: - Async job (202) flow
+
+    func testConvert202PollsUntilDoneAndDownloadsAudio() async throws {
+        let expectedAudio = Data([0x49, 0x44, 0x33, 0x04, 0x09])
+        var statusPolls = 0
+        var uploadRequestId: String?
+        var followUpRequestIds: [String?] = []
+        var followUpDeviceIds: [String?] = []
+        URLProtocolStub.requestHandler = { request in
+            switch (request.httpMethod, request.url?.path) {
+            case ("POST", "/impersonate"):
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Prefer"), "respond-async")
+                uploadRequestId = request.value(forHTTPHeaderField: "X-Request-Id")
+                return try Self.accepted(request, jobId: "abc123")
+            case ("GET", "/jobs/abc123"):
+                followUpRequestIds.append(request.value(forHTTPHeaderField: "X-Request-Id"))
+                followUpDeviceIds.append(request.value(forHTTPHeaderField: "X-Device-Id"))
+                statusPolls += 1
+                let body = statusPolls < 3
+                    ? #"{"status":"running"}"#
+                    : #"{"status":"done","audioUrl":"https://voice.test/jobs/abc123/audio"}"#
+                return try Self.response(for: request, statusCode: 200,
+                                         contentType: "application/json", data: Data(body.utf8))
+            case ("GET", "/jobs/abc123/audio"):
+                followUpRequestIds.append(request.value(forHTTPHeaderField: "X-Request-Id"))
+                followUpDeviceIds.append(request.value(forHTTPHeaderField: "X-Device-Id"))
+                return try Self.response(for: request, statusCode: 200,
+                                         contentType: "audio/mpeg", data: expectedAudio)
+            default:
+                XCTFail("Unexpected request \(request.httpMethod ?? "?") \(request.url?.absoluteString ?? "?")")
+                throw URLError(.badURL)
+            }
+        }
+
+        let uploadURL = try makeUploadFile()
+        defer { try? FileManager.default.removeItem(at: uploadURL) }
+
+        let audioURL = try await makeService().convert(audioURL: uploadURL, voiceId: "el-prez", engine: .modal)
+        defer { try? FileManager.default.removeItem(at: audioURL) }
+
+        XCTAssertEqual(audioURL.pathExtension, "mp3")
+        XCTAssertEqual(try Data(contentsOf: audioURL), expectedAudio)
+        XCTAssertEqual(statusPolls, 3)
+        // Polls and download carry the upload's telemetry so backend logs correlate.
+        XCTAssertEqual(followUpRequestIds.count, 4)
+        for id in followUpRequestIds { XCTAssertEqual(id, try XCTUnwrap(uploadRequestId)) }
+        for id in followUpDeviceIds { XCTAssertEqual(id, ClientTelemetry.installId) }
+    }
+
+    func testConvert202FailedJobSurfacesHTTPStatusFromCode() async throws {
+        URLProtocolStub.requestHandler = { request in
+            if request.httpMethod == "POST" { return try Self.accepted(request, jobId: "j1") }
+            return try Self.response(for: request, statusCode: 200, contentType: "application/json",
+                                     data: Data(#"{"status":"failed","code":502,"error":"engine failed"}"#.utf8))
+        }
+
+        do {
+            _ = try await convertOnce()
+            XCTFail("Expected httpStatus")
+        } catch let ConvertServiceError.httpStatus(code, body) {
+            XCTAssertEqual(code, 502)
+            XCTAssertEqual(body, "engine failed")
+        } catch {
+            XCTFail("Expected httpStatus, got \(error)")
+        }
+    }
+
+    func testConvert202UnknownJobSurfacesRetryableJobLostNotVoice404() async throws {
+        URLProtocolStub.requestHandler = { request in
+            if request.httpMethod == "POST" { return try Self.accepted(request, jobId: "gone") }
+            return try Self.response(for: request, statusCode: 404, contentType: "application/json",
+                                     data: Data(#"{"error":"unknown job"}"#.utf8))
+        }
+
+        do {
+            _ = try await convertOnce()
+            XCTFail("Expected jobLost")
+        } catch ConvertServiceError.jobLost {
+        } catch {
+            XCTFail("Expected jobLost, got \(error)")
+        }
+    }
+
+    func testConvert202GivesUpWithJobTimedOutWhenJobNeverFinishes() async throws {
+        URLProtocolStub.requestHandler = { request in
+            if request.httpMethod == "POST" { return try Self.accepted(request, jobId: "slow") }
+            return try Self.response(for: request, statusCode: 200, contentType: "application/json",
+                                     data: Data(#"{"status":"running"}"#.utf8))
+        }
+
+        do {
+            _ = try await convertOnce()
+            XCTFail("Expected jobTimedOut")
+        } catch ConvertServiceError.jobTimedOut {
+        } catch {
+            XCTFail("Expected jobTimedOut, got \(error)")
+        }
+    }
+
+    func testConvert202DoneWithNonAudioDownloadIsUnexpectedContentType() async throws {
+        URLProtocolStub.requestHandler = { request in
+            switch request.url?.path {
+            case "/impersonate":
+                return try Self.accepted(request, jobId: "j2")
+            case "/jobs/j2":
+                return try Self.response(for: request, statusCode: 200, contentType: "application/json",
+                                         data: Data(#"{"status":"done","audioUrl":"https://voice.test/jobs/j2/audio"}"#.utf8))
+            default:
+                return try Self.response(for: request, statusCode: 200, contentType: "text/html",
+                                         data: Data("<html/>".utf8))
+            }
+        }
+
+        do {
+            _ = try await convertOnce()
+            XCTFail("Expected unexpectedContentType")
+        } catch let ConvertServiceError.unexpectedContentType(contentType) {
+            XCTAssertEqual(contentType, "text/html")
+        } catch {
+            XCTFail("Expected unexpectedContentType, got \(error)")
+        }
+    }
+
+    func testConvert202CancellationWhilePollingThrowsCancellationError() async throws {
+        let uploadURL = try makeUploadFile()
+        defer { try? FileManager.default.removeItem(at: uploadURL) }
+        // Long timeout: only cancellation can end this convert.
+        let service = makeService(polling: .init(defaultInterval: 0.01, maxInterval: 0.01,
+                                                 timeout: 60, requestTimeout: 5))
+        var task: Task<URL, Error>?
+        URLProtocolStub.requestHandler = { request in
+            if request.httpMethod == "POST" { return try Self.accepted(request, jobId: "c1") }
+            task?.cancel()
+            return try Self.response(for: request, statusCode: 200, contentType: "application/json",
+                                     data: Data(#"{"status":"running"}"#.utf8))
+        }
+
+        task = Task { try await service.convert(audioURL: uploadURL, voiceId: "el-prez", engine: .modal) }
+        do {
+            _ = try await XCTUnwrap(task).value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+    }
+
+    private func convertOnce() async throws -> URL {
+        let uploadURL = try makeUploadFile()
+        defer { try? FileManager.default.removeItem(at: uploadURL) }
+        return try await makeService().convert(audioURL: uploadURL, voiceId: "el-prez", engine: .modal)
+    }
+
+    private static func accepted(_ request: URLRequest, jobId: String) throws -> (HTTPURLResponse, Data) {
+        try response(for: request, statusCode: 202,
+                     headers: ["Content-Type": "application/json", "Retry-After": "2"],
+                     data: Data(#"{"jobId":"\#(jobId)"}"#.utf8))
+    }
+
+    /// Polling is squeezed to milliseconds (maxInterval caps the 202's
+    /// `Retry-After: 2`) so job-flow tests finish well under a second.
+    private func makeService(
+        polling: LiveConvertService.JobPolling = .init(defaultInterval: 0.01, maxInterval: 0.01,
+                                                       timeout: 0.2, requestTimeout: 5)
+    ) -> LiveConvertService {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [URLProtocolStub.self]
         return LiveConvertService(
             baseURL: URL(string: "https://voice.test")!,
-            session: URLSession(configuration: configuration)
+            session: URLSession(configuration: configuration),
+            jobPolling: polling
         )
     }
 
