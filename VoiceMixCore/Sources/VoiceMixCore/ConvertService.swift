@@ -32,6 +32,11 @@ enum ConvertServiceError: Error {
     case busy(retryAfter: Int)
     /// A successful response did not contain the negotiated MP3 payload.
     case unexpectedContentType(String?)
+    /// The async job vanished server-side (poll/audio 404, e.g. backend
+    /// restart). Retryable — NOT the same as a 404 unknown voice.
+    case jobLost
+    /// The async job never finished within the client's polling budget.
+    case jobTimedOut
     /// Transport-level failure: offline, timeout, DNS, TLS, etc.
     case network(underlying: Error)
 }

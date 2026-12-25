@@ -7,13 +7,38 @@ import os
 /// `POST /impersonate`. Both take a multipart body with a `voiceId` form field
 /// and an `audio` file part; for modal we send EXACTLY those two parts (no
 /// `text` part — the backend rejects sending both audio and text).
+///
+/// The upload sends `Accept: audio/mpeg` plus `Prefer: respond-async`, because
+/// a GPU cold start can exceed Cloudflare's 100s first-byte limit (524):
+/// - `202 {"jobId"}` → admitted; poll `GET /jobs/{jobId}` every `Retry-After`
+///   seconds until `{"status":"done","audioUrl"}` (then download the mp3) or
+///   `{"status":"failed","code","error"}` (→ `httpStatus(code)`). A poll 404
+///   (job lost, e.g. backend restart) → `.jobLost`; giving up → `.jobTimedOut`.
+/// - `200 audio/mpeg` → an older backend ignored `Prefer`; the body is the mp3.
+/// - `503` + `Retry-After` → `.busy`; other non-2xx → `httpStatus`.
 public struct LiveConvertService: ConvertService {
+    /// Timing for the `202` job-polling flow; injectable so tests run fast.
+    public struct JobPolling: Sendable {
+        /// Poll interval when the 202 carries no usable `Retry-After`.
+        var defaultInterval: TimeInterval
+        /// Upper bound on a server-suggested interval.
+        var maxInterval: TimeInterval
+        /// Total time from the 202 before giving up with `.jobTimedOut`.
+        var timeout: TimeInterval
+        /// Per-request timeout for each poll / the audio download.
+        var requestTimeout: TimeInterval
+
+        public static let standard = JobPolling(defaultInterval: 2, maxInterval: 10,
+                                                timeout: 240, requestTimeout: 30)
+    }
+
     /// Mirror of the backend's 10 MiB upload limit. We fail fast with a typed
     /// error before buffering the file rather than uploading and eating a 413.
     static let maxUploadBytes = 10 * 1024 * 1024
 
     let baseURL: URL
     let session: URLSession
+    let jobPolling: JobPolling
 
     private let log = Logger(subsystem: "com.aaron.voiceMixer", category: "network")
 
@@ -28,9 +53,12 @@ public struct LiveConvertService: ConvertService {
         return URLSession(configuration: config)
     }()
 
-    public init(baseURL: URL = Config.baseURL, session: URLSession = LiveConvertService.convertSession) {
+    public init(baseURL: URL = Config.baseURL,
+                session: URLSession = LiveConvertService.convertSession,
+                jobPolling: JobPolling = .standard) {
         self.baseURL = baseURL
         self.session = session
+        self.jobPolling = jobPolling
     }
 
     public func convert(audioURL: URL, voiceId: String, engine: VoiceEngine) async throws -> URL {
@@ -50,6 +78,28 @@ public struct LiveConvertService: ConvertService {
         let (data, response) = try await performUpload(request, body: body, requestId: requestId)
         let payload = try validatedPayload(data, response, engine: engine, voiceId: voiceId,
                                            requestId: requestId)
+
+        let audio: Data
+        if let http = response as? HTTPURLResponse, http.statusCode == 202 {
+            let jobId = try Self.decodeJobId(data, http)
+            let interval = QueuedRetryPolicy.parseRetryAfter(http.value(forHTTPHeaderField: "Retry-After"))
+                .map(TimeInterval.init) ?? jobPolling.defaultInterval
+            log.info("JOB: accepted requestId=\(requestId, privacy: .public) jobId=\(jobId, privacy: .public)")
+            audio = try await awaitJobAudio(jobId: jobId,
+                                            interval: min(interval, jobPolling.maxInterval),
+                                            requestId: requestId)
+        } else {
+            try Self.requireAudioMPEG(response)
+            audio = payload
+        }
+
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voiceMix-\(UUID().uuidString).mp3")
+        try audio.write(to: destination, options: .atomic)
+        return destination
+    }
+
+    private static func requireAudioMPEG(_ response: URLResponse) throws {
         let contentType = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type")
         let mediaType = contentType?
             .split(separator: ";", maxSplits: 1)
@@ -58,11 +108,121 @@ public struct LiveConvertService: ConvertService {
         guard mediaType?.caseInsensitiveCompare("audio/mpeg") == .orderedSame else {
             throw ConvertServiceError.unexpectedContentType(contentType)
         }
+    }
 
-        let destination = FileManager.default.temporaryDirectory
-            .appendingPathComponent("voiceMix-\(UUID().uuidString).mp3")
-        try payload.write(to: destination, options: .atomic)
-        return destination
+    // MARK: - Async job (202) flow
+
+    private struct JobAccepted: Decodable { let jobId: String }
+
+    private struct JobStatus: Decodable {
+        let status: String
+        let audioUrl: String?
+        let code: Int?
+        let error: String?
+    }
+
+    private static func decodeJobId(_ data: Data, _ http: HTTPURLResponse) throws -> String {
+        guard let accepted = try? JSONDecoder().decode(JobAccepted.self, from: data),
+              !accepted.jobId.isEmpty else {
+            throw ConvertServiceError.unexpectedContentType(http.value(forHTTPHeaderField: "Content-Type"))
+        }
+        return accepted.jobId
+    }
+
+    /// Polls `GET /jobs/{jobId}` until done/failed or `jobPolling.timeout`
+    /// elapses, then downloads the finished mp3. Cancellation surfaces as
+    /// `CancellationError` (throwing sleep + checks around each request).
+    private func awaitJobAudio(jobId: String, interval: TimeInterval, requestId: String) async throws -> Data {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(jobPolling.timeout)
+        let statusURL = baseURL.appendingPathComponent("jobs").appendingPathComponent(jobId)
+        var polls = 0
+
+        while true {
+            try Task.checkCancellation()
+            polls += 1
+            let (data, http) = try await jobGET(statusURL, requestId: requestId)
+            switch http.statusCode {
+            case 200:
+                break
+            case 404:
+                log.error("JOB: lost requestId=\(requestId, privacy: .public) jobId=\(jobId, privacy: .public) polls=\(polls)")
+                throw ConvertServiceError.jobLost
+            default:
+                let bodyText = String(data: data.prefix(512), encoding: .utf8)
+                log.error("JOB: poll HTTP \(http.statusCode) requestId=\(requestId, privacy: .public) jobId=\(jobId, privacy: .public) polls=\(polls)")
+                throw ConvertServiceError.httpStatus(http.statusCode, body: bodyText)
+            }
+            guard let status = try? JSONDecoder().decode(JobStatus.self, from: data) else {
+                throw ConvertServiceError.unexpectedContentType(http.value(forHTTPHeaderField: "Content-Type"))
+            }
+
+            switch status.status {
+            case "done":
+                guard let audioUrl = status.audioUrl,
+                      let audioURL = URL(string: audioUrl, relativeTo: baseURL)?.absoluteURL else {
+                    throw ConvertServiceError.unexpectedContentType(http.value(forHTTPHeaderField: "Content-Type"))
+                }
+                log.info("JOB: done requestId=\(requestId, privacy: .public) jobId=\(jobId, privacy: .public) polls=\(polls)")
+                return try await downloadJobAudio(audioURL, jobId: jobId, requestId: requestId)
+            case "failed":
+                let code = status.code ?? 500
+                log.error("JOB: failed requestId=\(requestId, privacy: .public) jobId=\(jobId, privacy: .public) polls=\(polls) code=\(code)")
+                throw ConvertServiceError.httpStatus(code, body: status.error)
+            default:
+                // "running" (or an unknown future state) → keep polling.
+                break
+            }
+
+            if clock.now + .seconds(interval) >= deadline {
+                log.error("JOB: timed out requestId=\(requestId, privacy: .public) jobId=\(jobId, privacy: .public) polls=\(polls)")
+                throw ConvertServiceError.jobTimedOut
+            }
+            try await Task.sleep(for: .seconds(interval))
+        }
+    }
+
+    private func downloadJobAudio(_ url: URL, jobId: String, requestId: String) async throws -> Data {
+        let (data, http) = try await jobGET(url, requestId: requestId)
+        switch http.statusCode {
+        case 200:
+            try Self.requireAudioMPEG(http)
+            return data
+        case 404:
+            log.error("JOB: audio lost requestId=\(requestId, privacy: .public) jobId=\(jobId, privacy: .public)")
+            throw ConvertServiceError.jobLost
+        default:
+            log.error("JOB: audio HTTP \(http.statusCode) requestId=\(requestId, privacy: .public) jobId=\(jobId, privacy: .public)")
+            throw ConvertServiceError.httpStatus(http.statusCode, body: String(data: data.prefix(512), encoding: .utf8))
+        }
+    }
+
+    /// GET with the upload's telemetry headers and a short timeout. Transport
+    /// failures → `.network`, except cancellation → `CancellationError`.
+    private func jobGET(_ url: URL, requestId: String) async throws -> (Data, HTTPURLResponse) {
+        var request = URLRequest(url: url, timeoutInterval: jobPolling.requestTimeout)
+        applyTelemetryHeaders(to: &request, requestId: requestId)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            log.error("JOB: transport failure requestId=\(requestId, privacy: .public) \(error.localizedDescription)")
+            throw ConvertServiceError.network(underlying: error)
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw ConvertServiceError.httpStatus(-1, body: nil)
+        }
+        return (data, http)
+    }
+
+    private func applyTelemetryHeaders(to request: inout URLRequest, requestId: String) {
+        request.setValue(requestId, forHTTPHeaderField: "X-Request-Id")
+        request.setValue(ClientTelemetry.installId, forHTTPHeaderField: "X-Device-Id")
+        if let appVersion = ClientTelemetry.appVersion {
+            request.setValue(appVersion, forHTTPHeaderField: "X-App-Version")
+        }
     }
 
     private func endpoint(for engine: VoiceEngine) -> URL {
@@ -90,11 +250,8 @@ public struct LiveConvertService: ConvertService {
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.setValue("audio/mpeg", forHTTPHeaderField: "Accept")
-        request.setValue(requestId, forHTTPHeaderField: "X-Request-Id")
-        request.setValue(ClientTelemetry.installId, forHTTPHeaderField: "X-Device-Id")
-        if let appVersion = ClientTelemetry.appVersion {
-            request.setValue(appVersion, forHTTPHeaderField: "X-App-Version")
-        }
+        request.setValue("respond-async", forHTTPHeaderField: "Prefer")
+        applyTelemetryHeaders(to: &request, requestId: requestId)
         return request
     }
 

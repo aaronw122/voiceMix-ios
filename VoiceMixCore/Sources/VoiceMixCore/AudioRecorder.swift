@@ -19,21 +19,36 @@ public final class AudioRecorder: NSObject {
 
     static let maxDurationSeconds: TimeInterval = 180
 
-    private var recorder: AVAudioRecorder?
-    private var maxDurationTimer: Timer?
-    /// Start time — wall-clock backstop for the cap if the run-loop timer fires late.
-    private var recordingStartedAt: Date?
-    /// Our own capture-intent flag: `recorder.isRecording` can already read false
-    /// by the time an interruption `.began` arrives, so we track intent separately.
-    private var isCapturing = false
-    private(set) var fileURL: URL?
-    var didReachMaxDuration: ((URL?) -> Void)?
+    /// Everything that exists only for the duration of one take.
+    private struct Capture {
+        let recorder: AVAudioRecorder
+        let url: URL
+        /// Wall-clock backstop for the cap if the run-loop timer fires late.
+        let startedAt: Date
+        let maxDurationTimer: Timer
+    }
+
+    /// `.capturing` is our own capture intent: `recorder.isRecording` can already read
+    /// false by the time an interruption `.began` arrives, so stop/interrupt/cap logic
+    /// gates on this state rather than on the recorder.
+    private enum State {
+        case idle
+        case capturing(Capture)
+    }
+
+    private var state: State = .idle
+
+    /// The cap stopped capture. Carries the finished take's file URL.
+    var didReachMaxDuration: ((URL) -> Void)?
     /// An `AVAudioSession` interruption (`.began`, e.g. screen lock — an extension
     /// has no background-audio entitlement) stopped capture. Carries the partial
     /// take's file URL so the caller can preserve it on the record screen.
-    var didInterruptRecording: ((URL?) -> Void)?
+    var didInterruptRecording: ((URL) -> Void)?
 
-    var isRecording: Bool { recorder?.isRecording ?? false }
+    var isRecording: Bool {
+        guard case let .capturing(capture) = state else { return false }
+        return capture.recorder.isRecording
+    }
 
     func startRecording() throws {
         let session = AVAudioSession.sharedInstance()
@@ -58,11 +73,13 @@ public final class AudioRecorder: NSObject {
             throw RecorderError.failedToStart
         }
 
-        self.recorder = recorder
-        self.fileURL = url
-        self.recordingStartedAt = Date()
-        self.isCapturing = true
-        scheduleMaxDurationTimer()
+        if case let .capturing(previous) = state {
+            previous.maxDurationTimer.invalidate()
+        }
+        state = .capturing(Capture(recorder: recorder,
+                                   url: url,
+                                   startedAt: Date(),
+                                   maxDurationTimer: makeMaxDurationTimer()))
     }
 
     /// Trailing capture window held open after the user taps stop, before the AAC file is
@@ -78,25 +95,23 @@ public final class AudioRecorder: NSObject {
     /// the app is resigning active and must finalize the file before suspension).
     @discardableResult
     func stopRecording(tail: Bool) async -> URL? {
-        if tail, isRecording {
+        if tail, case .capturing = state {
             try? await Task.sleep(nanoseconds: UInt64(Self.stopTailBuffer * 1_000_000_000))
         }
         return stopRecording()
     }
 
-    /// Stops recording and returns the finished file URL.
+    /// Stops capture and returns the finished file URL, or `nil` if nothing was
+    /// capturing (already stopped by the cap, an interruption, or an earlier stop).
     @discardableResult
     func stopRecording() -> URL? {
-        maxDurationTimer?.invalidate()
-        maxDurationTimer = nil
-        recordingStartedAt = nil
-        isCapturing = false
-        recorder?.stop()
-        let url = fileURL
-        recorder = nil
+        guard case let .capturing(capture) = state else { return nil }
+        state = .idle
+        capture.maxDurationTimer.invalidate()
+        capture.recorder.stop()
         // Release the session so other audio (playback bubble) behaves nicely.
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
-        return url
+        return capture.url
     }
 
     /// iOS interrupts an extension's `.playAndRecord` session on lock/background
@@ -104,22 +119,23 @@ public final class AudioRecorder: NSObject {
     /// partial take — its temp file is flushed and survives the suspension — then
     /// hand the URL back so the caller can restore it on the record screen.
     @objc private func handleSessionInterruption(_ note: Notification) {
-        guard isCapturing,
+        guard case .capturing = state,
               let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-              AVAudioSession.InterruptionType(rawValue: raw) == .began else { return }
-        let url = stopRecording()
+              AVAudioSession.InterruptionType(rawValue: raw) == .began,
+              let url = stopRecording() else { return }
         didInterruptRecording?(url)
     }
 
     /// Whether the active recording has run past the cap by wall-clock time.
     var hasExceededMaxDuration: Bool {
-        guard let recordingStartedAt else { return false }
-        return Date().timeIntervalSince(recordingStartedAt) >= Self.maxDurationSeconds
+        guard case let .capturing(capture) = state else { return false }
+        return Date().timeIntervalSince(capture.startedAt) >= Self.maxDurationSeconds
     }
 
     /// Current mic level normalized to 0...1 for the live waveform.
     func normalizedLevel() -> Double {
-        guard let recorder, recorder.isRecording else { return 0 }
+        guard case let .capturing(capture) = state, capture.recorder.isRecording else { return 0 }
+        let recorder = capture.recorder
         recorder.updateMeters()
         let power = recorder.averagePower(forChannel: 0)
         guard power.isFinite else { return 0 }
@@ -135,12 +151,12 @@ public final class AudioRecorder: NSObject {
         case failedToStart
     }
 
-    private func scheduleMaxDurationTimer() {
-        maxDurationTimer?.invalidate()
-        maxDurationTimer = Timer.scheduledTimer(withTimeInterval: Self.maxDurationSeconds,
-                                                repeats: false) { [weak self] _ in
-            guard let self, self.isRecording else { return }
-            let url = self.stopRecording()
+    /// One-shot cap timer; acts only while still capturing (`stopRecording()` returns
+    /// `nil` once idle, and invalidates this timer on every stop).
+    private func makeMaxDurationTimer() -> Timer {
+        Timer.scheduledTimer(withTimeInterval: Self.maxDurationSeconds,
+                             repeats: false) { [weak self] _ in
+            guard let self, let url = self.stopRecording() else { return }
             self.didReachMaxDuration?(url)
         }
     }
